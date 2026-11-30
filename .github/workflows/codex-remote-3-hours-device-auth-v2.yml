@@ -1,0 +1,121 @@
+name: Codex Remote - 3 Hours (Device Auth)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codex-remote-device-session
+  cancel-in-progress: true
+
+jobs:
+  codex-remote:
+    name: Authenticate and start Codex Remote Control
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Codex CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
+
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+
+          if ! command -v codex >/dev/null 2>&1; then
+            echo "::error::Codex CLI was not found after installation."
+            exit 1
+          fi
+
+          codex --version
+
+      - name: Sign in with ChatGPT device code
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "A one-time sign-in URL and code will appear below."
+          echo "On your phone, open the URL, sign in to ChatGPT, and enter the code."
+          echo "Keep this workflow log private until the code expires."
+
+          # This command waits for approval on the phone.
+          # The 20-minute limit prevents an unattended runner from waiting forever.
+          timeout --foreground 20m codex login --device-auth
+
+          codex login status
+
+      - name: Start Codex Remote Control
+        shell: bash
+        run: |
+          set -euo pipefail
+          codex remote-control start
+
+      - name: Generate the Remote Control pairing code
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          pairing_file="$RUNNER_TEMP/codex-pairing.json"
+          codex remote-control pair --json > "$pairing_file"
+
+          pairing_code="$(jq -r '.manualPairingCode // .pairingCode // empty' "$pairing_file")"
+          environment_id="$(jq -r '.environmentId // empty' "$pairing_file")"
+          expires_at="$(jq -r '.expiresAt // "Not provided"' "$pairing_file")"
+
+          if [ -z "$pairing_code" ]; then
+            echo "::error::The Codex CLI did not return a pairing code."
+            echo "Check the preceding step logs for the Remote Control error."
+            cat "$pairing_file"
+            exit 1
+          fi
+
+          {
+            echo "## Codex Remote Control is ready"
+            echo ""
+            echo "- Pairing code: **\`$pairing_code\`**"
+            echo "- Environment ID: \`$environment_id\`"
+            echo "- Code expiry: \`$expires_at\`"
+            echo ""
+            echo "The pairing code is temporary. Do not share this workflow run or its logs."
+            echo ""
+            echo "The runner will remain active for up to 3 hours after setup."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          rm -f "$pairing_file"
+
+      - name: Keep the remote runner alive for 3 hours
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          end_time=$(( $(date +%s) + 10800 ))
+
+          while [ "$(date +%s)" -lt "$end_time" ]; do
+            remaining=$(( end_time - $(date +%s) ))
+            echo "Codex Remote Control runner is active; ${remaining}s remain."
+            sleep 30
+          done
+
+          echo "The three-hour runner window has ended."
+
+      - name: Stop Remote Control and clear local login
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          if command -v codex >/dev/null 2>&1; then
+            codex remote-control stop
+            codex logout
+          fi
+          rm -f "$RUNNER_TEMP/codex-pairing.json"
+          echo "Cleanup finished."
